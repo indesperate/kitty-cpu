@@ -17,6 +17,8 @@ typedef struct CpuSpriteEntry {
     sprite_index decoration_idx;
     uint16_t min_x, max_x, min_y, max_y; // tight ink bbox (max exclusive; empty if min_x >= max_x)
     bool is_colored;
+    bool is_binary_mask;
+    bool is_solid_rect;
     bool has_underline_exclude;
 } CpuSpriteEntry;
 

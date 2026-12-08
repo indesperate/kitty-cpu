@@ -75,7 +75,9 @@ cpu_send_sprite_to_gpu(FONTS_DATA_HANDLE fg, sprite_index idx, pixel *buf, sprit
     // pixel layout from fonts.c is R<<24 | G<<16 | B<<8 | A (GL_RGBA + GL_UNSIGNED_INT_8_8_8_8).
     // Compute tight ink bounding box and detect whether any inked pixel is non-white (color emoji/bitmap).
     unsigned min_x = cw, max_x = 0, min_y = ch, max_y = 0;
+    unsigned opaque_count = 0;
     bool is_colored = false;
+    bool is_binary = true;
     for (unsigned y = 0; y < ch; y++) {
         const pixel *row = buf + (size_t)y * cw;
         for (unsigned x = 0; x < cw; x++) {
@@ -87,6 +89,8 @@ cpu_send_sprite_to_gpu(FONTS_DATA_HANDLE fg, sprite_index idx, pixel *buf, sprit
                 if (y < min_y) min_y = y;
                 if (y + 1u > max_y) max_y = y + 1u;
                 if ((px >> 8) != 0xffffffu) is_colored = true;
+                if (a == 255u) opaque_count++;
+                else is_binary = false;
             }
         }
     }
@@ -96,6 +100,9 @@ cpu_send_sprite_to_gpu(FONTS_DATA_HANDLE fg, sprite_index idx, pixel *buf, sprit
     e->min_y = (uint16_t)min_y;
     e->max_y = (uint16_t)max_y;
     e->is_colored = is_colored;
+    const bool has_ink = (min_x < max_x && min_y < max_y);
+    e->is_binary_mask = has_ink && !is_colored && is_binary;
+    e->is_solid_rect = e->is_binary_mask && (opaque_count == (max_x - min_x) * (max_y - min_y));
 
     if (min_x < max_x && min_y < max_y) {
         e->alpha = malloc(area);

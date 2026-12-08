@@ -40,7 +40,7 @@ typedef struct CpuCellUniforms {
     unsigned cursor_x1, cursor_x2, cursor_y1, cursor_y2;
     float cursor_opacity, inactive_text_alpha, fg_override_threshold, row_offset, dim_opacity, blink_opacity;
     int fg_override_algo;
-    bool linear_mode, old_gamma;
+    bool linear_mode, old_gamma, has_transparent_bg;
     float text_gamma_adjustment, text_contrast;
     uint64_t color_table_hash;
 } CpuCellUniforms;
@@ -354,8 +354,10 @@ populate_uniforms(
     u->highlight_bg = COLOR(highlight_bg);
     u->bg_colors[0] = COLOR(default_bg);
     u->bg_opacities[0] = bg_alpha;
+    u->has_transparent_bg = (bg_alpha < 0.999f);
     for (unsigned i = 1; i < 8; i++) {
         colorprofile_to_transparent_color(cp, i - 1, &u->bg_colors[i], &u->bg_opacities[i]);
+        if (u->bg_colors[i] != UINT32_MAX && u->bg_opacities[i] < 0.999f) u->has_transparent_bg = true;
     }
     u->extra_cursor_fg = screen->extra_cursors.color.text.val;
     u->extra_cursor_bg = screen->extra_cursors.color.cursor.val;
@@ -567,9 +569,11 @@ resolve_cell(
 
     // Background opacity
     float bg_alpha = 1.0f;
-    for (unsigned i = 0; i < 8u; i++) {
-        if (u->bg_colors[i] != UINT32_MAX && (u->bg_colors[i] & 0xffffffu) == bg_rgb) {
-            bg_alpha *= u->bg_opacities[i];
+    if (u->has_transparent_bg) {
+        for (unsigned i = 0; i < 8u; i++) {
+            if (u->bg_colors[i] != UINT32_MAX && (u->bg_colors[i] & 0xffffffu) == bg_rgb) {
+                bg_alpha *= u->bg_opacities[i];
+            }
         }
     }
 
@@ -667,6 +671,42 @@ blit_mono_sprite_to_cell(
     const unsigned ly0 = (unsigned)(y0 - cell_y);
     const unsigned ly1 = (unsigned)(y1 - cell_y);
     uint32_t *dst_base = fb + (size_t)cell_y * fb_stride + cell_x;
+
+    // Ultra-fast path for solid rectangles & binary masks (block elements ▀▄█, box drawing, underlines, cursors):
+    // skips ramp cache lookup and alpha blending completely with bit-exact output!
+    if (!exclude_cols && eff_alpha >= 0.998f) {
+        if (sp->is_solid_rect) {
+            const uint32_t opaque_fg = cpu_pack_rgb_opaque(fg_rgb);
+            const unsigned span_w = lx1 - lx0;
+            for (unsigned y = ly0; y < ly1; y++) {
+                cpu_fill_span_u32(dst_base + (size_t)y * fb_stride + lx0, span_w, opaque_fg);
+            }
+            return;
+        }
+        if (sp->is_binary_mask) {
+            const uint32_t opaque_fg = cpu_pack_rgb_opaque(fg_rgb);
+            const unsigned span_w = lx1 - lx0;
+            for (unsigned y = ly0; y < ly1; y++) {
+                uint32_t *drow = dst_base + (size_t)y * fb_stride + lx0;
+                const uint8_t *mrow = sp->alpha + (size_t)y * cell_w + lx0;
+                unsigned x = 0;
+                while (x + 8u <= span_w) {
+                    uint64_t chunk;
+                    memcpy(&chunk, mrow + x, 8);
+                    if (chunk != 0) {
+                        for (unsigned k = 0; k < 8u; k++) {
+                            if (mrow[x + k]) drow[x + k] = opaque_fg;
+                        }
+                    }
+                    x += 8u;
+                }
+                for (; x < span_w; x++) {
+                    if (mrow[x]) drow[x] = opaque_fg;
+                }
+            }
+            return;
+        }
+    }
 
     // Ultra-fast L1 ramp lookup when over a constant opaque background with no column exclusion
     if (opaque_const_bg && !exclude_cols && rcache) {
@@ -768,8 +808,8 @@ draw_cell_foreground(
     const CpuSpriteEntry *glyph_sp = rc->glyph_idx ? cpu_sprite_get(fg_handle, rc->glyph_idx) : NULL;
 
     // 1. Underline (drawn under glyph, honoring descender exclusion mask!)
-    if (rc->underline_idx) {
-        const CpuSpriteEntry *ul_sp = cpu_sprite_get(fg_handle, rc->underline_idx);
+    const CpuSpriteEntry *ul_sp = rc->underline_idx ? cpu_sprite_get(fg_handle, rc->underline_idx) : NULL;
+    if (ul_sp) {
         const uint8_t *excl = (glyph_sp && glyph_sp->has_underline_exclude) ? glyph_sp->underline_exclude : NULL;
         blit_mono_sprite_to_cell(
             fb, fb_stride, cell_x, cell_y, clip_x1, clip_y1, clip_x2, clip_y2,
@@ -778,7 +818,8 @@ draw_cell_foreground(
 
     // 2. Main character glyph (color emoji or monochrome)
     if (glyph_sp) {
-        const bool can_use_ramp = opaque_const_bg && !rc->underline_idx;
+        const bool ul_overlaps = ul_sp && (glyph_sp->max_y > ul_sp->min_y && glyph_sp->min_y < ul_sp->max_y);
+        const bool can_use_ramp = opaque_const_bg && !ul_overlaps;
         if (rc->is_colored_sprite && glyph_sp->is_colored) {
             blit_color_sprite_to_cell(
                 fb, fb_stride, cell_x, cell_y, clip_x1, clip_y1, clip_x2, clip_y2,
@@ -899,50 +940,56 @@ render_rows_worker(unsigned idx_start, unsigned idx_end, unsigned worker_id, voi
 
         if (job->pass_mode == CPU_PASS_BOTH) {
             // Fast path: coalesce contiguous dirty cells with identical background into ONE span fill,
-            // then render foreground glyphs for the dirty cells in that span!
+            // resolving each dirty cell only ONCE into a small stack batch!
+            ResolvedCell batch[256];
+            ResolvedCell next_rc;
+            bool have_next = false;
             unsigned col = 0;
             while (col < cols) {
-                if (!cell_is_dirty_on_row(v, u, row, col, job->full_row_redraw)) {
-                    col++;
-                    continue;
+                if (have_next) {
+                    batch[0] = next_rc;
+                    have_next = false;
+                } else {
+                    if (!cell_is_dirty_on_row(v, u, row, col, job->full_row_redraw)) {
+                        col++;
+                        continue;
+                    }
+                    resolve_cell(&row_cells[col], row_sel[col], row, col, u, v->color_table, job->fg_handle, true, &batch[0]);
                 }
 
-                // Start a contiguous dirty run sharing the same resolved background
-                ResolvedCell first_rc;
-                resolve_cell(&row_cells[col], row_sel[col], row, col, u, v->color_table, job->fg_handle, true, &first_rc);
-                const bool draw_bg_first = !(first_rc.has_default_bg && !job->draw_default_bg);
+                // Extend a contiguous dirty run sharing the same resolved background (capped at 256 per batch)
+                const bool draw_bg_first = !(batch[0].has_default_bg && !job->draw_default_bg);
+                unsigned run_len = 1u;
 
-                unsigned run_end = col + 1u;
-                while (run_end < cols && cell_is_dirty_on_row(v, u, row, run_end, job->full_row_redraw)) {
-                    ResolvedCell next_bg;
-                    resolve_cell(&row_cells[run_end], row_sel[run_end], row, run_end, u, v->color_table, job->fg_handle, false, &next_bg);
-                    bool draw_bg_next = !(next_bg.has_default_bg && !job->draw_default_bg);
-                    if (draw_bg_next != draw_bg_first || next_bg.bg_rgb != first_rc.bg_rgb || fabsf(next_bg.bg_alpha - first_rc.bg_alpha) > 1e-4f) break;
-                    run_end++;
+                while (col + run_len < cols && run_len < 256u && cell_is_dirty_on_row(v, u, row, col + run_len, job->full_row_redraw)) {
+                    ResolvedCell *next = &batch[run_len];
+                    resolve_cell(&row_cells[col + run_len], row_sel[col + run_len], row, col + run_len, u, v->color_table, job->fg_handle, true, next);
+                    bool draw_bg_next = !(next->has_default_bg && !job->draw_default_bg);
+                    if (draw_bg_next != draw_bg_first || next->bg_rgb != batch[0].bg_rgb || fabsf(next->bg_alpha - batch[0].bg_alpha) > 1e-4f) {
+                        next_rc = *next;
+                        have_next = true;
+                        break;
+                    }
+                    run_len++;
                 }
 
+                const unsigned run_end = col + run_len;
                 int rx1 = job->vp_left + (int)(col * cw);
                 int rx2 = job->vp_left + (int)(run_end * cw);
                 if (rx1 < job->clip_x1) rx1 = job->clip_x1;
                 if (rx2 > job->clip_x2) rx2 = job->clip_x2;
 
                 if (draw_bg_first && rx1 < rx2) {
-                    fill_bg_span(job->fb, job->fb_stride, rx1, ry1, rx2, ry2, first_rc.bg_rgb, first_rc.bg_alpha, job->blend_bg_over_existing, u->linear_mode);
+                    fill_bg_span(job->fb, job->fb_stride, rx1, ry1, rx2, ry2, batch[0].bg_rgb, batch[0].bg_alpha, job->blend_bg_over_existing, u->linear_mode);
                 }
 
-                const bool opaque_const_bg = draw_bg_first && !job->blend_bg_over_existing && first_rc.bg_alpha >= 0.998f;
-                for (unsigned c = col; c < run_end; c++) {
-                    ResolvedCell rc;
-                    if (c == col) {
-                        rc = first_rc;
-                    } else {
-                        resolve_cell(&row_cells[c], row_sel[c], row, c, u, v->color_table, job->fg_handle, true, &rc);
-                    }
-                    if (!rc.skip_text) {
-                        int cx = job->vp_left + (int)(c * cw);
+                const bool opaque_const_bg = draw_bg_first && !job->blend_bg_over_existing && batch[0].bg_alpha >= 0.998f;
+                for (unsigned i = 0; i < run_len; i++) {
+                    if (!batch[i].skip_text) {
+                        int cx = job->vp_left + (int)((col + i) * cw);
                         draw_cell_foreground(
                             job->fb, job->fb_stride, cx, cell_y, job->clip_x1, job->clip_y1, job->clip_x2, job->clip_y2,
-                            &rc, job->fg_handle, u, rcache, opaque_const_bg);
+                            &batch[i], job->fg_handle, u, rcache, opaque_const_bg);
                     }
                 }
 
@@ -1016,65 +1063,105 @@ dispatch_row_pass(RowRenderJob *job, unsigned num_dirty, CpuDamage *target_damag
 // }}}
 
 // Dynamic scroll-band detection + contiguous memmove pixel scrolling {{{
-static void
+static bool
 try_scroll_blit_optimization(
     CpuCellVao *v,
     const CpuCellUniforms *u,
     uint32_t *fb, unsigned fb_stride,
     int vp_left, int vp_top, int vp_w, int vp_h,
+    int row_off_px,
     CpuDamage *damage) {
     const unsigned lines = u->lines;
     const unsigned cols = u->columns;
     const unsigned ch = u->cell_height;
-    if (!v->has_prev || lines < 6u || v->render_lines != lines || v->prev_render_lines != lines || !ch) return;
+    if (!v->has_prev || lines < 6u || !ch || v->render_lines != v->prev_render_lines) return false;
+
+    // Support both alt-screen (render_lines == lines, row_off_px == 0) and
+    // main-screen pixel-scroll overscan (render_lines == lines + 1, row_off_px == -cell_height).
+    unsigned render_off = 0;
+    if (v->render_lines == lines && row_off_px == 0) {
+        render_off = 0;
+    } else if (v->render_lines == lines + 1u && row_off_px == -(int)ch) {
+        render_off = 1u;
+    } else {
+        return false;
+    }
+
+    const uint64_t *cur_h = v->cur_row_hashes + render_off;
+    const uint64_t *prev_h = v->prev_row_hashes + render_off;
+
+    // Quick abort: if fewer than 4 visible rows actually changed, no scroll-blit needed!
+    unsigned changed_rows = 0;
+    for (unsigned r = 0; r < lines; r++) {
+        if (cur_h[r] != prev_h[r]) changed_rows++;
+    }
+    const unsigned min_saved = MAX(4u, lines / 4u);
+    if (changed_rows < min_saved) return false;
 
     // Candidate scroll deltas: try small interactive scrolls first (+1, -1, +2, -2, ...)
     const int max_delta = (int)(lines / 2u);
     int best_delta = 0;
-    unsigned best_start = 0, best_len = 0;
+    unsigned best_start = 0, best_len = 0, best_saved = 0;
 
     for (int mag = 1; mag <= max_delta; mag++) {
         for (int sign = 0; sign < 2; sign++) {
             int delta = sign == 0 ? mag : -mag; // cur[r] == prev[r + delta]
-            unsigned cur_start = 0, cur_len = 0;
+            unsigned cur_start = 0, cur_len = 0, cur_saved = 0;
             for (unsigned r = 0; r < lines; r++) {
                 int pr = (int)r + delta;
                 bool match = false;
+                bool saves_work = false;
                 if (pr >= 0 && pr < (int)lines) {
-                    if (v->cur_row_hashes[r] == v->prev_row_hashes[pr]) {
+                    if (cur_h[r] == prev_h[pr]) {
                         match = true;
+                        saves_work = (cur_h[r] != prev_h[r]);
                     } else if (
-                        (r >= u->cursor_y1 && r <= u->cursor_y2) ||
-                        ((unsigned)pr >= v->prev_u.cursor_y1 && (unsigned)pr <= v->prev_u.cursor_y2)) {
+                        ((r + render_off) >= u->cursor_y1 && (r + render_off) <= u->cursor_y2) ||
+                        (((unsigned)pr + render_off) >= v->prev_u.cursor_y1 && ((unsigned)pr + render_off) <= v->prev_u.cursor_y2)) {
                         // Allow cursor row inside the scroll band to keep the band contiguous
-                        // (the cell differ will still repaint the cursor cell cleanly!)
                         match = (cur_len > 0);
                     }
                 }
                 if (match) {
-                    if (cur_len == 0) cur_start = r;
+                    if (cur_len == 0) {
+                        cur_start = r;
+                        cur_saved = 0;
+                    }
                     cur_len++;
-                    if (cur_len > best_len) {
+                    if (saves_work) cur_saved++;
+                    if (cur_saved > best_saved || (cur_saved == best_saved && cur_len > best_len)) {
+                        best_saved = cur_saved;
                         best_len = cur_len;
                         best_start = cur_start;
                         best_delta = delta;
                     }
                 } else {
                     cur_len = 0;
+                    cur_saved = 0;
                 }
             }
-            if (best_len >= lines - (unsigned)mag - 2u) goto found;
+            if (best_saved + (unsigned)mag + 2u >= changed_rows && best_saved >= min_saved) goto found;
         }
     }
 
 found:
-    if (best_delta == 0 || best_len < MAX(4u, lines / 3u)) return;
+    if (best_delta == 0 || best_saved < min_saved || best_len < MAX(4u, lines / 3u)) return false;
+
+    // Trim unchanged leading/trailing rows from the band so we don't needlessly memmove stationary blank edges
+    while (best_len > 0 && cur_h[best_start] == prev_h[best_start]) {
+        best_start++;
+        best_len--;
+    }
+    while (best_len > 0 && cur_h[best_start + best_len - 1u] == prev_h[best_start + best_len - 1u]) {
+        best_len--;
+    }
+    if (best_len < min_saved) return false;
 
     // Perform pixel shift of [best_start .. best_start + best_len) from prev_row = r + best_delta -> dst_row = r
     const int dst_y = vp_top + (int)(best_start * ch);
     const int src_y = vp_top + (int)(((int)best_start + best_delta) * (int)ch);
     const int band_h = (int)(best_len * ch);
-    if (dst_y < 0 || src_y < 0 || dst_y + band_h > vp_top + vp_h || src_y + band_h > vp_top + vp_h) return;
+    if (dst_y < 0 || src_y < 0 || dst_y + band_h > vp_top + vp_h || src_y + band_h > vp_top + vp_h) return false;
 
     if (vp_left == 0 && (unsigned)vp_w == fb_stride) {
         // Full-width single-window fast path: ONE contiguous AVX2/ERMS memmove!
@@ -1100,30 +1187,59 @@ found:
         }
     }
 
-    // Shift shadow arrays identically so subsequent cell diff skips unchanged shifted rows!
+    // Shift shadow arrays identically (in render_lines coordinates, offset by render_off)
+    const unsigned arr_start = render_off + best_start;
+    const unsigned arr_end = arr_start + best_len;
+    const int src_arr_start = (int)arr_start + best_delta;
+    const int src_arr_end = (int)arr_end + best_delta;
     memmove(
-        v->prev_cells + (size_t)best_start * cols,
-        v->prev_cells + (size_t)((int)best_start + best_delta) * cols,
+        v->prev_cells + (size_t)arr_start * cols,
+        v->prev_cells + (size_t)src_arr_start * cols,
         (size_t)best_len * cols * sizeof(GPUCell));
     memmove(
-        v->prev_selection + (size_t)best_start * cols,
-        v->prev_selection + (size_t)((int)best_start + best_delta) * cols,
+        v->prev_selection + (size_t)arr_start * cols,
+        v->prev_selection + (size_t)src_arr_start * cols,
         (size_t)best_len * cols);
     memmove(
-        v->prev_row_hashes + best_start,
-        v->prev_row_hashes + (size_t)((int)best_start + best_delta),
+        v->prev_row_hashes + arr_start,
+        v->prev_row_hashes + (size_t)src_arr_start,
         (size_t)best_len * sizeof(uint64_t));
 
-    // If the old cursor was inside the moved source band, shift prev_u cursor coordinates so
-    // the moved old-cursor pixels get erased cleanly!
-    int moved_cy1 = (int)v->prev_u.cursor_y1 - best_delta;
-    int moved_cy2 = (int)v->prev_u.cursor_y2 - best_delta;
-    if (moved_cy1 >= (int)best_start && moved_cy2 < (int)(best_start + best_len)) {
-        v->prev_u.cursor_y1 = (unsigned)moved_cy1;
-        v->prev_u.cursor_y2 = (unsigned)moved_cy2;
+    // Poison exact shadow cells for any moved old-cursor pixels, any unoverwritten old-cursor
+    // pixels, and any new-cursor cells overwritten by the memmove so cursor erasure/drawing
+    // is guaranteed bit-exact without redrawing unaffected cells.
+#define POISON_CELL_SPAN(ry, cx1, cx2) do { \
+    unsigned _ry = (ry); \
+    if (_ry < v->render_lines) { \
+        v->prev_row_hashes[_ry] = ~v->cur_row_hashes[_ry]; \
+        unsigned _c1 = (cx1), _c2 = MIN((cx2), cols - 1u); \
+        for (unsigned _cx = _c1; _cx <= _c2; _cx++) { \
+            v->prev_selection[(size_t)_ry * cols + _cx] |= 0x80u; \
+        } \
+    } \
+} while (0)
+
+    if (v->prev_u.cursor_y1 <= v->prev_u.cursor_y2 && v->prev_u.cursor_x1 <= v->prev_u.cursor_x2) {
+        for (unsigned cy = v->prev_u.cursor_y1; cy <= v->prev_u.cursor_y2 && cy < v->render_lines; cy++) {
+            if ((int)cy >= src_arr_start && (int)cy < src_arr_end) {
+                POISON_CELL_SPAN((unsigned)((int)cy - best_delta), v->prev_u.cursor_x1, v->prev_u.cursor_x2);
+            }
+            if (cy < arr_start || cy >= arr_end) {
+                POISON_CELL_SPAN(cy, v->prev_u.cursor_x1, v->prev_u.cursor_x2);
+            }
+        }
     }
+    if (u->cursor_y1 <= u->cursor_y2 && u->cursor_x1 <= u->cursor_x2) {
+        for (unsigned cy = u->cursor_y1; cy <= u->cursor_y2 && cy < v->render_lines; cy++) {
+            if (cy >= arr_start && cy < arr_end) {
+                POISON_CELL_SPAN(cy, u->cursor_x1, u->cursor_x2);
+            }
+        }
+    }
+#undef POISON_CELL_SPAN
 
     if (damage) cpu_damage_add(damage, vp_left, dst_y, vp_left + vp_w, dst_y + band_h);
+    return true;
 }
 // }}}
 
@@ -1346,9 +1462,9 @@ cpu_draw_cells(
     const int clip_y2 = MIN((int)fb_h, vp_top + vp_h);
     if (clip_x1 >= clip_x2 || clip_y1 >= clip_y2) return;
 
-    // Scroll-blit optimization (only in clean non-layered mode without bgimage/graphics/pixel-scroll)
-    if (!full_redraw && !has_any_graphics && !has_bgimg && !has_overlays && row_off_px == 0) {
-        try_scroll_blit_optimization(v, &u, fb, fb_stride, vp_left, vp_top, vp_w, vp_h, damage);
+    // Scroll-blit optimization (in clean non-layered mode without bgimage/graphics/overlays)
+    if (!full_redraw && !has_any_graphics && !has_bgimg && !has_overlays) {
+        try_scroll_blit_optimization(v, &u, fb, fb_stride, vp_left, vp_top, vp_w, vp_h, row_off_px, damage);
     }
 
     // Collect dirty rows (unioning graphics-changed rows if Kitty Graphics moved/deleted/animated)
@@ -1371,6 +1487,10 @@ cpu_draw_cells(
          u.cursor_y1 != v->prev_u.cursor_y1 || u.cursor_y2 != v->prev_u.cursor_y2);
 
     for (unsigned r = 0; r < rlines; r++) {
+        int ry1 = vp_top + (int)(r * u.cell_height) + row_off_px;
+        int ry2 = ry1 + (int)u.cell_height;
+        if (ry2 <= clip_y1 || ry1 >= clip_y2) continue;
+
         bool r_dirty = full_redraw || (v->cur_row_hashes[r] != v->prev_row_hashes[r]);
         if (!r_dirty && cursor_style_changed) {
             if ((r >= u.cursor_y1 && r <= u.cursor_y2) || (r >= v->prev_u.cursor_y1 && r <= v->prev_u.cursor_y2)) {
@@ -1378,8 +1498,6 @@ cpu_draw_cells(
             }
         }
         if (!r_dirty && gfx_changed && !cpu_rect_is_empty(gfx_dirty_union)) {
-            int ry1 = vp_top + (int)(r * u.cell_height) + row_off_px;
-            int ry2 = ry1 + (int)u.cell_height;
             if (ry1 < gfx_dirty_union.y2 && ry2 > gfx_dirty_union.y1) r_dirty = true;
         }
         if (r_dirty) dirty_rows[num_dirty++] = r;

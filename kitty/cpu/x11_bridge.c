@@ -62,6 +62,7 @@ struct CpuX11Buffer {
     GC gc;
     unsigned width, height, stride_px;
     bool using_shm;
+    bool shm_sync_pending;
     bool needs_swizzle;
     XImage *ximg;
     XShmSegmentInfo shminfo;
@@ -122,6 +123,7 @@ release_image(CpuX11Buffer *buf) {
     if (buf->ximg) {
         if (buf->using_shm) {
             if (buf->dpy) {
+                buf->shm_sync_pending = false;
                 x11.XShmDetach(buf->dpy, &buf->shminfo);
                 x11.XSync(buf->dpy, False);
             }
@@ -321,12 +323,19 @@ cpu_x11_buffer_present_rect(CpuX11Buffer *buf, int x, int y, int w, int h) {
 void
 cpu_x11_buffer_flush(CpuX11Buffer *buf) {
     if (!buf || !buf->dpy) return;
+    x11.XFlush(buf->dpy);
     if (buf->using_shm) {
-        // Ensure the X server finishes reading the SHM dirty rects before the next frame mutates pixels.
-        x11.XSync(buf->dpy, False);
-    } else {
-        x11.XFlush(buf->dpy);
+        // Defer XSync until the start of the next frame's write so X11's SHM copy
+        // overlaps with kitty's idle/PTY-read/parse/diff phases.
+        buf->shm_sync_pending = true;
     }
+}
+
+void
+cpu_x11_buffer_sync_before_write(CpuX11Buffer *buf) {
+    if (!buf || !buf->shm_sync_pending || !buf->dpy) return;
+    x11.XSync(buf->dpy, False);
+    buf->shm_sync_pending = false;
 }
 
 bool
@@ -382,6 +391,7 @@ uint32_t *cpu_x11_buffer_pixels(CpuX11Buffer *buf, unsigned *width, unsigned *he
 }
 void cpu_x11_buffer_present_rect(CpuX11Buffer *buf, int x, int y, int w, int h) { (void)buf; (void)x; (void)y; (void)w; (void)h; }
 void cpu_x11_buffer_flush(CpuX11Buffer *buf) { (void)buf; }
+void cpu_x11_buffer_sync_before_write(CpuX11Buffer *buf) { (void)buf; }
 bool cpu_x11_buffer_uses_shm(const CpuX11Buffer *buf) { (void)buf; return false; }
 const char *cpu_x11_transport_name(void) { return "offscreen"; }
 

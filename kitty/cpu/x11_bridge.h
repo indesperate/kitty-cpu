@@ -19,5 +19,6 @@ void cpu_x11_buffer_destroy(CpuX11Buffer *buf);
 uint32_t *cpu_x11_buffer_pixels(CpuX11Buffer *buf, unsigned *width, unsigned *height, unsigned *stride_px, int *depth);
 void cpu_x11_buffer_present_rect(CpuX11Buffer *buf, int x, int y, int w, int h);
 void cpu_x11_buffer_flush(CpuX11Buffer *buf);
+void cpu_x11_buffer_sync_before_write(CpuX11Buffer *buf);
 bool cpu_x11_buffer_uses_shm(const CpuX11Buffer *buf);
 const char *cpu_x11_transport_name(void);

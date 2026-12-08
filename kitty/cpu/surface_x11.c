@@ -78,6 +78,7 @@ cpu_surface_destroy(OSWindow *w) {
 uint32_t *
 cpu_surface_pixels(CpuSurface *s, unsigned *width, unsigned *height, unsigned *stride_px, int *depth) {
     if (!s || !s->x11_buf) return NULL;
+    cpu_x11_buffer_sync_before_write(s->x11_buf);
     return cpu_x11_buffer_pixels(s->x11_buf, width, height, stride_px, depth);
 }
 
