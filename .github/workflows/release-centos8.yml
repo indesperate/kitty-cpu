@@ -1,0 +1,54 @@
+name: Release CentOS 8 CPU Bundle
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional existing or new release tag (leave empty to build artifact only)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-centos8:
+    name: Build self-contained CentOS 8 x86_64 tarball
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and verify CentOS 8 CPU-only bundle
+        run: ./packaging/centos8/build.sh
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: sha256sum kitty-cpu-centos8-x86_64.tar.xz > SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitty-cpu-centos8-x86_64
+          path: |
+            dist/kitty-cpu-centos8-x86_64.tar.xz
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/kitty-cpu-centos8-x86_64.tar.xz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/kitty-cpu-centos8-x86_64.tar.xz \
+              dist/SHA256SUMS.txt \
+              --title "$TAG" \
+              --generate-notes
+          fi
