@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and verify CentOS 8 CPU-only bundle
         run: ./packaging/centos8/build.sh
@@ -30,7 +30,7 @@ jobs:
         run: sha256sum kitty-cpu-centos8-x86_64.tar.xz > SHA256SUMS.txt
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kitty-cpu-centos8-x86_64
           path: |
