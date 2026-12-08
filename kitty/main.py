@@ -98,6 +98,11 @@ def set_custom_ibeam_cursor() -> None:
 
 
 def load_all_shaders() -> None:
+    from .fast_data_types import get_options, is_cpu_renderer
+    if is_cpu_renderer():
+        if get_options().custom_shaders:
+            log_error('Custom shaders are disabled when using the CPU renderer; ignoring custom_shaders')
+        return
     try:
         load_shader_programs()
     except ValueError as err:

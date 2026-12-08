@@ -2336,6 +2336,13 @@ _glfwPlatformCreateWindow(
         } else if (ctxconfig->source == GLFW_OSMESA_CONTEXT_API) {
             if (!_glfwInitOSMesa()) return false;
         }
+    } else if (fbconfig->transparent) {
+        XVisualInfo vi;
+        if (XMatchVisualInfo(_glfw.x11.display, _glfw.x11.screen, 32, TrueColor, &vi) &&
+            _glfwIsVisualTransparentX11(vi.visual)) {
+            visual = vi.visual;
+            depth = vi.depth;
+        }
     }
 
     if (!visual) {

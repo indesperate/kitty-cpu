@@ -32,6 +32,7 @@ static void
 apply_swap_interval(int val) {
     (void)val;
 #ifndef __APPLE__
+    if (global_state.use_cpu_renderer) return;
     if (val < 0) val = OPT(sync_to_monitor) && !global_state.is_wayland ? 1 : 0;
     glfwSwapInterval(val);
 #endif
@@ -404,10 +405,11 @@ change_live_resize_state(OSWindow *w, bool in_progress) {
 #ifdef __APPLE__
         cocoa_out_of_sequence_render(w);
 #else
-        GLFWwindow *orig_ctx = make_os_window_context_current(w);
-        apply_swap_interval(in_progress ? 0 : -1);
-        if (orig_ctx) glfwMakeContextCurrent(orig_ctx);
-
+        if (!global_state.use_cpu_renderer) {
+            GLFWwindow *orig_ctx = make_os_window_context_current(w);
+            apply_swap_interval(in_progress ? 0 : -1);
+            if (orig_ctx) glfwMakeContextCurrent(orig_ctx);
+        }
 #endif
     }
 }
@@ -464,6 +466,11 @@ dpi_change_callback(GLFWwindow *w, float x_scale UNUSED, float y_scale UNUSED) {
 static void
 refresh_callback(GLFWwindow *w) {
     if (!set_callback_window(w)) return;
+    if (global_state.use_cpu_renderer) {
+        cpu_renderer_on_expose(global_state.callback_os_window);
+        global_state.callback_os_window = NULL;
+        return;
+    }
     if (!global_state.callback_os_window->redraw_count) global_state.callback_os_window->redraw_count++;
     global_state.callback_os_window = NULL;
     request_tick_callback();
@@ -1738,6 +1745,10 @@ set_os_window_icon(PyObject UNUSED *self, PyObject *args) {
 
 void *
 make_os_window_context_current(OSWindow *w) {
+    if (global_state.use_cpu_renderer) {
+        OSWindow *prev = cpu_renderer_set_current_os_window(w);
+        return prev ? prev->handle : NULL;
+    }
     GLFWwindow *current_context = glfwGetCurrentContext();
     if (w->handle != current_context) {
         glfwMakeContextCurrent(w->handle);
@@ -2364,13 +2375,35 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     if (lsc && window_state != WINDOW_HIDDEN) window_state = WINDOW_NORMAL;
 
     static bool is_first_window = true;
+#ifndef KITTY_CPU_ONLY
+    RendererBackend requested_renderer = RENDERER_AUTO;
+#endif
     if (is_first_window) {
+#ifdef KITTY_CPU_ONLY
+        global_state.use_cpu_renderer = true;
+#else
+        requested_renderer = (RendererBackend)OPT(renderer);
+        const char *env_renderer = getenv("KITTY_RENDERER");
+        if (env_renderer && env_renderer[0]) {
+            if (strcmp(env_renderer, "cpu") == 0) requested_renderer = RENDERER_CPU;
+            else if (strcmp(env_renderer, "gl") == 0 || strcmp(env_renderer, "opengl") == 0) requested_renderer = RENDERER_GL;
+            else if (strcmp(env_renderer, "auto") == 0) requested_renderer = RENDERER_AUTO;
+        }
+        if (requested_renderer == RENDERER_CPU && !global_state.is_wayland && !global_state.is_apple) {
+            global_state.use_cpu_renderer = true;
+        }
+#endif
 #ifndef __APPLE__
         glfwConfigureMomentumScroller(OPT(momentum_scroll), -1, -1, 0);
 #endif
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, OPENGL_REQUIRED_VERSION_MAJOR);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, OPENGL_REQUIRED_VERSION_MINOR);
-        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, true);
+        if (global_state.use_cpu_renderer) {
+            glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        } else {
+            glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, OPENGL_REQUIRED_VERSION_MAJOR);
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, OPENGL_REQUIRED_VERSION_MINOR);
+            glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, true);
+        }
         // We don't use depth and stencil buffers
         glfwWindowHint(GLFW_DEPTH_BITS, 0);
         glfwWindowHint(GLFW_STENCIL_BITS, 0);
@@ -2388,7 +2421,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         // Sigh. Wayland is such a pile of steaming crap.
         // See https://github.com/kovidgoyal/kitty/issues/7174#issuecomment-2000033873
         // GL_FRAMEBUFFER_SRGB works anyway without this on Wayland.
-        if (!global_state.is_wayland) glfwWindowHint(GLFW_SRGB_CAPABLE, true);
+        if (!global_state.is_wayland && !global_state.use_cpu_renderer) glfwWindowHint(GLFW_SRGB_CAPABLE, true);
 #ifdef __APPLE__
         cocoa_set_activation_policy(OPT(macos_hide_from_tasks) || lsc != NULL);
         glfwWindowHint(GLFW_COCOA_GRAPHICS_SWITCHING, true);
@@ -2423,7 +2456,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     // creation, which causes a resize event and all the associated processing.
     // The temp window is used to get the DPI. On Wayland no temp window can be
     // used, so start with window visible unless hidden window requested.
-    GLFWwindow *common_context = global_state.num_os_windows ? global_state.os_windows[0].handle : NULL;
+    GLFWwindow *common_context = (!global_state.use_cpu_renderer && global_state.num_os_windows) ? global_state.os_windows[0].handle : NULL;
     GLFWwindow *temp_window = NULL;
     glfwWindowHint(GLFW_VISIBLE, window_state != WINDOW_HIDDEN && global_state.is_wayland);
     float xscale, yscale;
@@ -2468,6 +2501,40 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
 
         glfwGetError(NULL); // clear any stale error
         temp_window = glfwCreateWindow(640, 480, "temp", NULL, common_context, NULL);
+#ifndef KITTY_CPU_ONLY
+        if (is_first_window && requested_renderer == RENDERER_AUTO && !global_state.use_cpu_renderer && !global_state.is_apple) {
+            bool fallback_to_cpu = false;
+            const char *fallback_reason = NULL;
+            if (temp_window == NULL) {
+                fallback_to_cpu = true;
+                fallback_reason = "OpenGL context creation failed";
+            } else {
+                glfwMakeContextCurrent(temp_window);
+                typedef const unsigned char *(*gl_get_string_fn)(unsigned int);
+                gl_get_string_fn get_str = (gl_get_string_fn)glfwGetProcAddress("glGetString");
+                const char *gl_rend = get_str ? (const char *)get_str(0x1F01u) : NULL;
+                if (!gl_rend || strstr(gl_rend, "llvmpipe") || strstr(gl_rend, "softpipe") || strstr(gl_rend, "swrast") ||
+                    strstr(gl_rend, "SwiftShader") || strstr(gl_rend, "Software Rasterizer")) {
+                    fallback_to_cpu = true;
+                    fallback_reason = gl_rend ? gl_rend : "unknown GL_RENDERER";
+                }
+                glfwMakeContextCurrent(NULL);
+            }
+            if (fallback_to_cpu) {
+                if (temp_window) {
+                    glfwDestroyWindow(temp_window);
+                    temp_window = NULL;
+                }
+                log_error("Automatically selecting CPU renderer (reason: %s)", fallback_reason);
+                global_state.use_cpu_renderer = true;
+                common_context = NULL;
+                glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+                glfwWindowHint(GLFW_SRGB_CAPABLE, false);
+                glfwGetError(NULL);
+                temp_window = glfwCreateWindow(640, 480, "temp", NULL, NULL, NULL);
+            }
+        }
+#endif
         if (temp_window == NULL) glfw_failure(false);
         get_window_content_scale(temp_window, &xscale, &yscale, &xdpi, &ydpi);
     }
@@ -2498,7 +2565,9 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         initial_window_size_py_callback = get_window_size;
     }
     glfwGetError(NULL); // clear any stale error
-    GLFWwindow *glfw_window = glfwCreateWindow(width, height, title_utf8, NULL, temp_window ? temp_window : common_context, lsc);
+    if (global_state.use_cpu_renderer) glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    GLFWwindow *glfw_window = glfwCreateWindow(
+        width, height, title_utf8, NULL, global_state.use_cpu_renderer ? NULL : (temp_window ? temp_window : common_context), lsc);
     initial_window_size_py_callback = NULL;
     if (temp_window) {
         glfwDestroyWindow(temp_window);
@@ -2508,15 +2577,19 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
 #undef glfw_failure
     // Set titlebar-only mode before the window becomes visible
     if (global_state.is_wayland && (OPT(hide_window_decorations) & 2) && glfwWaylandSetTitlebarHidden) { glfwWaylandSetTitlebarHidden(glfw_window, true); }
-    glfwMakeContextCurrent(glfw_window);
-    if (is_first_window) initialize_gpu();
     bool is_semi_transparent = glfwGetWindowAttrib(glfw_window, GLFW_TRANSPARENT_FRAMEBUFFER);
-    // blank the window once so that there is no initial flash of color
-    // changing, in case the background color is not black
-    blank_canvas(is_semi_transparent ? OPT(background_opacity) : 1.0f, OPT(background), true);
-    apply_swap_interval(-1);
-    // On Wayland the initial swap is allowed only after the first XDG configure event
-    if (glfwAreSwapsAllowed(glfw_window)) glfwSwapBuffers(glfw_window);
+    if (global_state.use_cpu_renderer) {
+        if (is_first_window) initialize_gpu();
+    } else {
+        glfwMakeContextCurrent(glfw_window);
+        if (is_first_window) initialize_gpu();
+        // blank the window once so that there is no initial flash of color
+        // changing, in case the background color is not black
+        blank_canvas(is_semi_transparent ? OPT(background_opacity) : 1.0f, OPT(background), true);
+        apply_swap_interval(-1);
+        // On Wayland the initial swap is allowed only after the first XDG configure event
+        if (glfwAreSwapsAllowed(glfw_window)) glfwSwapBuffers(glfw_window);
+    }
     glfwSetInputMode(glfw_window, GLFW_LOCK_KEY_MODS, true);
     PyObject *pret = PyObject_CallFunction(pre_show_callback, "N", native_window_handle(glfw_window));
     if (pret == NULL) return NULL;
@@ -2538,16 +2611,18 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         }
     }
     if (is_first_window) {
-        PyObject *ret = PyObject_CallNoArgs(load_programs);
-        if (ret == NULL) return NULL;
-        Py_DECREF(ret);
+        if (!global_state.use_cpu_renderer) {
+            PyObject *ret = PyObject_CallNoArgs(load_programs);
+            if (ret == NULL) return NULL;
+            Py_DECREF(ret);
+        }
         get_platform_dependent_config_values(glfw_window);
-        if (!global_state.supports_framebuffer_srgb) {
+        if (!global_state.use_cpu_renderer && !global_state.supports_framebuffer_srgb) {
             log_error("The OpenGL drivers dont support GL_FRAMEBUFFER_SRGB this will cause a small rendering performance penalty");
         }
         is_first_window = false;
     }
-    bind_shader_globals_to_current_context();
+    if (!global_state.use_cpu_renderer) bind_shader_globals_to_current_context();
     OSWindow *w = add_os_window();
     w->handle = glfw_window;
     w->disallow_title_changes = disallow_override_title;
@@ -2578,6 +2653,11 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     if (logo.pixels && logo.width && logo.height && (!lsc || !global_state.is_wayland)) glfwSetWindowIcon(glfw_window, 1, &logo);
     set_glfw_mouse_pointer_shape_in_window(glfw_window, OPT(default_pointer_shape));
     update_os_window_viewport(w, false);
+    if (global_state.use_cpu_renderer) {
+        cpu_renderer_set_current_os_window(w);
+        blank_canvas(is_semi_transparent ? OPT(background_opacity) : 1.0f, OPT(background), true);
+        cpu_renderer_present_os_window(w);
+    }
     glfwSetWindowPosCallback(glfw_window, window_pos_callback);
     // missing size callback
     glfwSetWindowCloseCallback(glfw_window, window_close_callback);
@@ -2686,6 +2766,7 @@ destroy_os_window(OSWindow *w) {
         // Ensure mouse cursor is visible and reset to default shape, needed on macOS
         show_mouse_cursor(w->handle);
         glfwSetCursor(w->handle, NULL);
+        if (global_state.use_cpu_renderer) cpu_renderer_destroy_os_window(w);
         glfwDestroyWindow(w->handle);
     }
     w->handle = NULL;
@@ -3315,6 +3396,11 @@ is_mouse_hidden(OSWindow *w) {
 
 void
 swap_window_buffers(OSWindow *os_window) {
+    if (global_state.use_cpu_renderer) {
+        cpu_renderer_present_os_window(os_window);
+        os_window->keep_rendering_till_swap = 0;
+        return;
+    }
     if (glfwAreSwapsAllowed(os_window->handle)) {
         glfwSwapBuffers(os_window->handle);
         os_window->keep_rendering_till_swap = 0;

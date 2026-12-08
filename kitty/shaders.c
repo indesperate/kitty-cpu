@@ -5,6 +5,7 @@
  * Distributed under terms of the GPL3 license.
  */
 
+#include "gl_rename.h"
 #include "fonts.h"
 #include "gl.h"
 #include "cleanup.h"

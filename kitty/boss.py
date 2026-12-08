@@ -3762,7 +3762,9 @@ class Boss:
                 # that the user's color scheme preference has changed.
                 w.report_color_scheme_preference_if_wanted()
             w.refresh(reload_all_gpu_data=True)
-        load_shader_programs.recompile_if_needed()
+        from .fast_data_types import is_cpu_renderer
+        if not is_cpu_renderer():
+            load_shader_programs.recompile_if_needed()
         self.monitor_desktop_session_if_needed()
 
     @ac(
