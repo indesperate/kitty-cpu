@@ -220,7 +220,15 @@ typedef struct Options {
     bool generate_256_palette;
     int drag_threshold;
     float text_fg_override_threshold;
+    int renderer;
+    int cpu_render_threads;
+    int cpu_render_color_space;
+    int cpu_render_image_scaling;
 } Options;
+
+typedef enum { RENDERER_AUTO = 0, RENDERER_GL = 1, RENDERER_CPU = 2 } RendererBackend;
+typedef enum { CPU_COLOR_SPACE_LINEAR = 0, CPU_COLOR_SPACE_SRGB = 1 } CpuColorSpace;
+typedef enum { CPU_IMAGE_SCALING_BILINEAR = 0, CPU_IMAGE_SCALING_NEAREST = 1 } CpuImageScaling;
 
 typedef struct WindowLogoRenderData {
     window_logo_id_t id;
@@ -770,6 +778,7 @@ typedef struct OSWindow {
         // pointer map texture shared by all OS Windows
         gpu_render_target_t framebuffer_id;
     } pointer_map;
+    void *cpu_surface;
 } OSWindow;
 
 static inline float
@@ -799,6 +808,7 @@ typedef struct GlobalState {
     size_t num_os_windows, capacity;
     OSWindow *callback_os_window;
     bool is_wayland, is_apple;
+    bool use_cpu_renderer;
     bool has_render_frames;
     bool debug_rendering, debug_font_fallback;
     bool has_pending_resizes, has_pending_closes;
@@ -1089,3 +1099,8 @@ bool change_drag_image(int idx);
 int start_window_drag(Window *w, bool in_test_mode);
 int notify_drag_data_ready(id_type os_window_id, const char *mime_type, const char *data, size_t data_sz, int type);
 BackgroundImage *background_image_for_os_window(OSWindow *w);
+void cpu_renderer_destroy_os_window(OSWindow *w);
+void cpu_renderer_present_os_window(OSWindow *w);
+bool cpu_renderer_on_expose(OSWindow *w);
+void cpu_renderer_on_resize(OSWindow *w, unsigned width, unsigned height);
+OSWindow *cpu_renderer_set_current_os_window(OSWindow *w);
